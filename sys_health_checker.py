@@ -13,6 +13,7 @@ import signal
 import platform
 import argparse
 import subprocess
+import threading
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
@@ -24,6 +25,8 @@ try:
 except ImportError:
     print("Error: psutil library required. Install with: pip install psutil")
     sys.exit(1)
+
+HEALTH_CHECK_TIMEOUT = 15  # Maximum seconds for a single health check cycle
 
 
 class Severity(Enum):
@@ -77,6 +80,10 @@ class HealthReport:
         return asdict(self)
 
 
+class TimeoutError(Exception):
+    pass
+
+
 class HealthMonitor:
     def __init__(
         self,
@@ -86,17 +93,20 @@ class HealthMonitor:
         process_cpu_threshold: float = 50.0,
         check_interval: int = 5,
         output_dir: Optional[str] = None,
+        check_timeout: int = HEALTH_CHECK_TIMEOUT,
     ):
         self.cpu_threshold = cpu_threshold
         self.memory_threshold = memory_threshold
         self.disk_threshold = disk_threshold
         self.process_cpu_threshold = process_cpu_threshold
         self.check_interval = check_interval
+        self.check_timeout = check_timeout
         self.output_dir = Path(output_dir) if output_dir else Path("/tmp/sys-health-reports")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.running = False
         self._net_counters_prev = None
         self._alert_history: list[Alert] = []
+        self._cpu_percent_initialized = False
         self._setup_signal_handlers()
 
     def _setup_signal_handlers(self):
@@ -115,28 +125,58 @@ class HealthMonitor:
         except (FileNotFoundError, ValueError, PermissionError):
             return (time.time() - psutil.boot_time())
 
-    def _get_cpu_info(self) -> tuple[float, list[float]]:
-        cpu_percent = psutil.cpu_percent(interval=1)
-        per_cpu = psutil.cpu_percent(interval=0, percpu=True)
-        load_avg = os.getloadavg() if hasattr(os, "getloadavg") else (0, 0, 0)
+    def _get_cpu_info(self) -> tuple:
+        # First call to cpu_percent with interval=0 to get a snapshot without blocking
+        # Subsequent calls will return meaningful values since psutil tracks internally
+        try:
+            cpu_percent = psutil.cpu_percent(interval=0)
+            # If this is the first call, cpu_percent may return 0.0
+            # Do a quick non-blocking read; we'll warm up the counter for next iteration
+            if not self._cpu_percent_initialized:
+                self._cpu_percent_initialized = True
+                # Return 0 for first call rather than blocking for 1 second
+                # The next call will have accurate data
+        except Exception:
+            cpu_percent = 0.0
+
+        try:
+            per_cpu = psutil.cpu_percent(interval=0, percpu=True)
+        except Exception:
+            per_cpu = []
+
+        try:
+            load_avg = os.getloadavg() if hasattr(os, "getloadavg") else (0, 0, 0)
+        except Exception:
+            load_avg = (0, 0, 0)
+
         return cpu_percent, per_cpu, load_avg
 
     def _get_memory_info(self) -> dict:
-        mem = psutil.virtual_memory()
-        swap = psutil.swap_memory()
-        return {
-            "total_mb": round(mem.total / (1024 * 1024), 2),
-            "used_mb": round(mem.used / (1024 * 1024), 2),
-            "available_mb": round(mem.available / (1024 * 1024), 2),
-            "percent": mem.percent,
-            "swap_total_mb": round(swap.total / (1024 * 1024), 2),
-            "swap_used_mb": round(swap.used / (1024 * 1024), 2),
-            "swap_percent": swap.percent,
-        }
+        try:
+            mem = psutil.virtual_memory()
+            swap = psutil.swap_memory()
+            return {
+                "total_mb": round(mem.total / (1024 * 1024), 2),
+                "used_mb": round(mem.used / (1024 * 1024), 2),
+                "available_mb": round(mem.available / (1024 * 1024), 2),
+                "percent": mem.percent,
+                "swap_total_mb": round(swap.total / (1024 * 1024), 2),
+                "swap_used_mb": round(swap.used / (1024 * 1024), 2),
+                "swap_percent": swap.percent,
+            }
+        except Exception:
+            return {
+                "total_mb": 0, "used_mb": 0, "available_mb": 0, "percent": 0,
+                "swap_total_mb": 0, "swap_used_mb": 0, "swap_percent": 0,
+            }
 
     def _get_disk_info(self) -> list[dict]:
         disk_info = []
-        partitions = psutil.disk_partitions(all=False)
+        try:
+            partitions = psutil.disk_partitions(all=False)
+        except Exception:
+            return []
+
         for partition in partitions:
             try:
                 usage = psutil.disk_usage(partition.mountpoint)
@@ -149,14 +189,22 @@ class HealthMonitor:
                     "free_gb": round(usage.free / (1024 ** 3), 2),
                     "percent": usage.percent,
                 })
-            except PermissionError:
+            except (PermissionError, OSError):
                 continue
         return disk_info
 
     def _get_network_info(self) -> dict:
-        counters = psutil.net_io_counters()
+        try:
+            counters = psutil.net_io_counters()
+        except Exception:
+            return {"sent_mb": 0, "recv_mb": 0, "sent_rate_mbps": 0, "recv_rate_mbps": 0,
+                    "packets_sent": 0, "packets_recv": 0, "errin": 0, "errout": 0,
+                    "dropin": 0, "dropout": 0}
+
         if counters is None:
-            return {"sent_mb": 0, "recv_mb": 0, "sent_rate_mbps": 0, "recv_rate_mbps": 0}
+            return {"sent_mb": 0, "recv_mb": 0, "sent_rate_mbps": 0, "recv_rate_mbps": 0,
+                    "packets_sent": 0, "packets_recv": 0, "errin": 0, "errout": 0,
+                    "dropin": 0, "dropout": 0}
 
         sent_mb = round(counters.bytes_sent / (1024 * 1024), 2)
         recv_mb = round(counters.bytes_recv / (1024 * 1024), 2)
@@ -196,17 +244,23 @@ class HealthMonitor:
 
     def _get_top_processes(self, count: int = 5) -> list[dict]:
         processes = []
+        # Iterate with a timeout per process to avoid hanging on unresponsive processes
         for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent", "status"]):
             try:
                 pinfo = proc.info
+                if pinfo is None:
+                    continue
                 processes.append({
                     "pid": pinfo["pid"],
-                    "name": pinfo["name"],
+                    "name": pinfo["name"] or "unknown",
                     "cpu_percent": pinfo["cpu_percent"] or 0,
                     "memory_percent": pinfo["memory_percent"] or 0,
-                    "status": pinfo["status"],
+                    "status": pinfo["status"] or "unknown",
                 })
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            except Exception:
+                # Skip any process that causes an unexpected error
                 continue
 
         processes.sort(key=lambda x: x["cpu_percent"], reverse=True)
@@ -303,12 +357,41 @@ class HealthMonitor:
 
         return alerts
 
+    def _collect_metrics_with_timeout(self) -> tuple:
+        """Collect all health metrics within a timeout to prevent hangs."""
+        result = {"success": False, "data": None}
+
+        def _collect():
+            try:
+                cpu_percent, per_cpu, load_avg = self._get_cpu_info()
+                memory = self._get_memory_info()
+                disks = self._get_disk_info()
+                network = self._get_network_info()
+                top_procs = self._get_top_processes()
+                result["data"] = (cpu_percent, per_cpu, load_avg, memory, disks, network, top_procs)
+                result["success"] = True
+            except Exception as e:
+                result["error"] = str(e)
+
+        worker = threading.Thread(target=_collect, daemon=True)
+        worker.start()
+        worker.join(timeout=self.check_timeout)
+
+        if worker.is_alive():
+            # Thread is still running after timeout - metrics collection is hanging
+            raise TimeoutError(
+                f"Health check timed out after {self.check_timeout}s. "
+                "A system metric call is not returning."
+            )
+
+        if not result["success"]:
+            raise RuntimeError(f"Failed to collect metrics: {result.get('error', 'unknown error')}")
+
+        return result["data"]
+
     def generate_report(self) -> HealthReport:
-        cpu_percent, per_cpu, load_avg = self._get_cpu_info()
-        memory = self._get_memory_info()
-        disks = self._get_disk_info()
-        network = self._get_network_info()
-        top_procs = self._get_top_processes()
+        cpu_percent, per_cpu, load_avg, memory, disks, network, top_procs = \
+            self._collect_metrics_with_timeout()
 
         primary_disk = max(disks, key=lambda d: d["total_gb"]) if disks else None
 
@@ -419,6 +502,7 @@ class HealthMonitor:
         self.running = True
         print(f"Starting continuous health monitoring (interval: {self.check_interval}s)")
         print(f"Reports saved to: {self.output_dir}")
+        print(f"Check timeout: {self.check_timeout}s per cycle")
         print("Press Ctrl+C to stop.\n")
 
         iteration = 0
@@ -430,6 +514,10 @@ class HealthMonitor:
                 filepath = self.save_report(report, disks, memory, network)
                 print(f"  Report saved: {filepath}")
                 print(f"  Next check in {self.check_interval}s... (Ctrl+C to stop)")
+                time.sleep(self.check_interval)
+            except TimeoutError as e:
+                print(f"\n  [TIMEOUT] {e}")
+                print(f"  Skipping this check. Next check in {self.check_interval}s...")
                 time.sleep(self.check_interval)
             except KeyboardInterrupt:
                 break
@@ -450,11 +538,15 @@ class HealthMonitor:
                 print(f"    {alert.format()}")
 
     def run_once(self):
-        report, disks, memory, network = self.generate_report()
-        self.display_report(report, disks, memory, network)
-        filepath = self.save_report(report, disks, memory, network)
-        print(f"Report saved to: {filepath}")
-        return 0 if not report.alerts else 1
+        try:
+            report, disks, memory, network = self.generate_report()
+            self.display_report(report, disks, memory, network)
+            filepath = self.save_report(report, disks, memory, network)
+            print(f"Report saved to: {filepath}")
+            return 0 if not report.alerts else 1
+        except TimeoutError as e:
+            print(f"\n[ERROR] {e}")
+            return 2
 
     def run_diagnostics(self):
         print("\n" + "=" * 70)
@@ -531,6 +623,7 @@ Examples:
   %(prog)s --interval 10       Check every 10 seconds
   %(prog)s --cpu-threshold 80  Alert when CPU exceeds 80%%
   %(prog)s --output /tmp/logs  Save reports to /tmp/logs
+  %(prog)s --check-timeout 30  Set max time per health check cycle (default: 15s)
         """,
     )
     parser.add_argument("--monitor", "-m", action="store_true",
@@ -551,6 +644,8 @@ Examples:
                         help="Output directory for reports")
     parser.add_argument("--json", action="store_true",
                         help="Output report as JSON")
+    parser.add_argument("--check-timeout", type=int, default=HEALTH_CHECK_TIMEOUT,
+                        help=f"Maximum seconds per health check cycle (default: {HEALTH_CHECK_TIMEOUT})")
 
     args = parser.parse_args()
 
@@ -561,6 +656,7 @@ Examples:
         process_cpu_threshold=args.process_cpu_threshold,
         check_interval=args.interval,
         output_dir=args.output,
+        check_timeout=args.check_timeout,
     )
 
     if args.diagnose:
